@@ -73,6 +73,10 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 ENV RUSTUP_HOME="/root/.rustup"
 ENV CARGO_HOME="/root/.cargo"
 
+# IDL extraction invokes cargo with the nightly toolchain. Install it in the
+# image so a build does not download a toolchain or write the shared rustup dir.
+RUN rustup toolchain install nightly --profile minimal
+
 # Install Solana / Agave toolchain (Anza source; agave-install update no longer supported)
 ARG SOLANA_VERSION="3.1.8"
 RUN set -e; \
@@ -175,13 +179,16 @@ WORKDIR /app
 
 # Copy the binary and create programs directory structure
 COPY --from=builder /app/target/release/arch-server /usr/local/bin/
-RUN mkdir -p /app/programs && chmod -R 777 /app/programs
+COPY --from=builder /app/target/release/arch-idl /usr/local/bin/
+COPY --from=builder /app/target/release/arch-sandbox-run /usr/local/bin/
+RUN mkdir -p /app/programs && chown root:root /app/programs && chmod 711 /app/programs
 
 # Copy programs directory if it exists in the build context
 COPY programs /app/programs/
 
-# Ensure proper permissions
-RUN chmod -R 777 /app/programs
+# Programs root is traversable but not listable. Per-project directories are
+# created at build time with mode 0700 and a dedicated unprivileged owner.
+RUN chown root:root /app/programs && chmod 711 /app/programs
 
 # Copy Rust installations from base
 COPY --from=base /root/.cargo /root/.cargo
@@ -198,12 +205,11 @@ RUN gcc -shared -fPIC -o /usr/local/lib/libblock_link_local.so /tmp/block_link_l
     && chmod 755 /usr/local/lib/libblock_link_local.so
 
 # Create necessary directories with proper permissions
-RUN mkdir -p /app/programs/target/deploy && \
-    # Fix permissions - make sure all directories are accessible
-    chmod -R 755 /app && \
-    chmod -R 755 /root/.cargo && \
-    chmod -R 755 /usr/local/solana && \
-    chmod +x /usr/local/bin/arch-server
+RUN mkdir -p /app/programs && \
+    chmod 711 /app/programs && \
+    chmod 711 /root && \
+    chmod -R a-w /root/.cargo /root/.rustup /root/.cache /root/.local /usr/local/solana /opt/arch-sdk /opt/cargo-vendor /opt/cargo-home && \
+    chmod +x /usr/local/bin/arch-server /usr/local/bin/arch-idl /usr/local/bin/arch-sandbox-run
 
 # Set environment variables. User compiles inherit these. CARGO_HOME points at
 # the vendored config ([net] offline, git-fetch-with-cli = false), not a
@@ -241,7 +247,9 @@ HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=3 \
 # Expose port
 EXPOSE ${PORT}
 
-# Run as root for now to avoid permission issues
+# The server stays root so it can assign a distinct unprivileged user to each
+# build. User compiles drop privileges before exec and are refused if that
+# drop or Landlock setup fails.
 # USER appuser
 
 # Create a startup script
@@ -260,14 +268,9 @@ export CARGO_NET_OFFLINE=true\n\
 export CARGO_NET_GIT_FETCH_WITH_CLI=false\n\
 \n\
 mkdir -p /app/programs\n\
-chmod -R 777 /app/programs\n\
-# Create a test directory to verify permissions\n\
-TEST_UUID="test-uuid"\n\
-mkdir -p /app/programs/${TEST_UUID}/src\n\
-echo "[package]\nname = \"test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n" > /app/programs/${TEST_UUID}/Cargo.toml\n\
-echo "Directory structure verified at startup:"\n\
-ls -la /app/programs\n\
-ls -la /app/programs/${TEST_UUID}\n\
+chown root:root /app/programs\n\
+chmod 711 /app/programs\n\
+echo "Programs directory ready"\n\
 echo "PATH: $PATH"\n\
 echo "Checking for cargo-build-sbf:"\n\
 which cargo-build-sbf || echo "cargo-build-sbf not found"\n\

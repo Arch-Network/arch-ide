@@ -23,6 +23,7 @@ cloud-storage = "0.11.1"
 base64 = "0.21.7"
 native-tls = "=0.2.11"
 socket2 = "0.5"
+libc = "0.2"
 
 # IDL extraction for Satellite framework projects. The `build` feature
 # enables IdlBuilder, which orchestrates a host-target compile against the

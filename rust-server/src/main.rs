@@ -7,6 +7,7 @@ mod middlewares;
 mod program;
 mod redact;
 mod routes;
+mod sandbox;
 // mod test_bip322;  // Commented out - missing dependencies (arch_sdk, bitcoin, etc.)
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -32,6 +33,10 @@ async fn main() -> Result<()> {
     // Drop credential env before any compile. User source can embed the
     // compiler's environment with `option_env!` / `include_str!`.
     program::prepare_compile_environment();
+
+    if let Err(e) = sandbox::init() {
+        error!("Build isolation is unavailable; builds will be refused: {e}");
+    }
 
     program::init().await.map_err(|e| {
         error!("Failed to initialize program directory: {}", e);
