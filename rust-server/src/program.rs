@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command, sync::OnceLock, env};
+use std::{fs, path::{Path, PathBuf}, process::Command, sync::OnceLock, env};
 use anyhow::anyhow;
 use regex::Regex;
 use tokio::sync::mpsc;
@@ -11,7 +11,9 @@ use std::process::Stdio;
 use axum::http::{header, HeaderValue};
 use axum::response::IntoResponse;
 
-const PROGRAMS_DIR: &str = "programs";
+fn programs_root() -> std::path::PathBuf {
+    crate::sandbox::programs_dir()
+}
 /// Maximum number of source files per build (raised to support larger dropped projects e.g. Whirlpool-style).
 const MAX_FILE_AMOUNT: usize = 256;
 const MAX_PATH_LENGTH: usize = 128;
@@ -401,83 +403,17 @@ macro_rules! apply_build_sandbox {
 
 pub async fn init() -> anyhow::Result<()> {
     INIT.get_or_try_init(|| async {
-        let programs_dir = Path::new(PROGRAMS_DIR);
+        let programs_dir = programs_root();
         if !programs_dir.exists() {
-            fs::create_dir_all(programs_dir)?;
+            fs::create_dir_all(&programs_dir)?;
         }
 
-        let cargo_toml = r#"[package]
-name = "archpg"
-version = "0.1.0"
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib", "lib"]
-path = "default/src/lib.rs"
-
-[profile.release]
-overflow-checks = true
-incremental = true
-
-[dependencies]
-arch_program = "0.8.4"
-apl-associated-token-account = { version = "0.8.4", features = ["no-entrypoint"] }
-apl-token = { version = "0.8.4", features = ["no-entrypoint"] }
-apl-token-metadata = { version = "0.8.4", features = ["no-entrypoint"] }
-
-# Satellite framework (published crate)
-arch-satellite-lang = { version = "0.32.0", features = ["init-if-needed"] }
-arch-satellite-apl = "0.32.0"
-
-# Core serialization/encoding
-borsh = { version = "1.5.1", features = ["derive"] }
-
-# Utilities
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
-hex = { version = "0.4.3", default-features = false }
-sha256 = { version = "1.5.0", default-features = false }
-
-# Error handling
-thiserror = "*"
-
-# Logging
-log = "0.4.17"
-
-# Serialization
-serde = { version = "1.0.136", features = ["derive"], default-features = false }
-
-# Memory casting utilities
-bytemuck = { version = "^1.20.0", features = ["derive"] }
-
-# SBF toolchain compatibility: cap edition2024 crates (Cargo 1.84)
-toml_edit = ">=0.25.0, <0.25.6"
-toml_datetime = ">=1.0.0, <1.1.0"
-toml_parser = ">=1.0.0, <1.1.0"
-toml_writer = ">=1.0.0, <1.1.0"
-serde_spanned = ">=1.0.0, <1.1.0"
-unicode-segmentation = ">=1.0.0, <1.13.0"
-hashbrown = ">=0.14.0, <0.17.0"
-indexmap = ">=2.0.0, <2.14.0"
-
-# Testing
-[dev-dependencies]
-proptest = "1.5.0""#;
-
-        let manifest_path = programs_dir.join("Cargo.toml");
-        let cargo_toml = match vendored_sdk_root() {
-            Some(root) => rewrite_arch_sdk_paths(cargo_toml, &root),
-            None => cargo_toml.to_string(),
-        };
-        if manifest_path.exists() {
-            if let Some(root) = vendored_sdk_root() {
-                let current = fs::read_to_string(&manifest_path)?;
-                let rewritten = rewrite_arch_sdk_paths(&current, &root);
-                if rewritten != current {
-                    fs::write(&manifest_path, rewritten)?;
-                }
-            }
-        } else {
-            fs::write(manifest_path, cargo_toml)?;
+        // Cargo walks parent directories for a manifest. A Cargo.toml in the
+        // programs root would be visible to every build, and an unreadable one
+        // makes `cargo metadata` fail. Each project carries its own manifest.
+        let parent_manifest = programs_dir.join("Cargo.toml");
+        if parent_manifest.exists() {
+            fs::remove_file(&parent_manifest)?;
         }
 
         Ok::<(), anyhow::Error>(())
@@ -492,12 +428,18 @@ pub async fn warmup() -> anyhow::Result<()> {
     info!("🔥 Warming up build cache by pre-compiling dependencies...");
 
     let warmup_id = "warmup-cache";
-    let warmup_dir = Path::new(PROGRAMS_DIR).join(warmup_id);
+    let warmup_dir = programs_root().join(warmup_id);
 
     // Check if warmup build already exists (cached from previous run)
+    if crate::sandbox::build_cache_ready() {
+        info!("Build cache already warm");
+        return Ok(());
+    }
     let binary_path = warmup_dir.join("target/deploy/warmup.so");
     if binary_path.exists() {
-        info!("✅ Build cache already warm (found existing warmup build)");
+        let _ = crate::sandbox::publish_build_cache(&warmup_dir.join("target"));
+        let _ = crate::sandbox::lock_private_dir(&warmup_dir);
+        info!("Build cache already warm (found existing warmup build)");
         return Ok(());
     }
 
@@ -531,42 +473,161 @@ pub fn process_instruction(
 "#;
     fs::write(src_dir.join("lib.rs"), lib_rs)?;
 
+    if let Err(reason) = crate::sandbox::isolation_ready() {
+        info!("Skipping warmup because build isolation is unavailable: {reason}");
+        return Ok(());
+    }
+
     // Run the build in the background (don't block server startup)
     let warmup_dir_clone = warmup_dir.clone();
     tokio::spawn(async move {
         info!("🔨 Starting background warmup build...");
         let start = std::time::Instant::now();
+        let sandbox = match crate::sandbox::prepare_project("warmup-cache") {
+            Ok(sandbox) => sandbox,
+            Err(e) => {
+                info!("⚠️  Warmup isolation setup failed: {}", e);
+                return;
+            }
+        };
 
-        let mut warmup_cmd = TokioCommand::new("cargo");
+        let mut warmup_cmd = TokioCommand::new("cargo-build-sbf");
         warmup_cmd.args([
             "build-sbf",
+            "--offline",
+            "--skip-tools-install",
             "--manifest-path",
             &warmup_dir_clone.join("Cargo.toml").to_string_lossy(),
         ]);
-        apply_build_sandbox!(warmup_cmd);
-        let result = warmup_cmd
+        crate::sandbox::configure_command(&mut warmup_cmd, &sandbox, build_timeout_secs());
+        let mut child = match warmup_cmd
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) => {
+                info!("⚠️  Warmup build failed: {}", e);
+                let _ = crate::sandbox::lock_private_dir(&warmup_dir_clone);
+                crate::sandbox::release_project("warmup-cache");
+                return;
+            }
+        };
+        let child_pid = child.id().unwrap_or(0);
+        let stderr = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut err = String::new();
+            if let Some(stderr) = stderr {
+                let mut reader = BufReader::new(stderr);
+                let _ = tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut err).await;
+            }
+            err
+        });
+        let timeout = std::time::Duration::from_secs(build_timeout_secs());
+        let result = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                if child_pid != 0 {
+                    crate::sandbox::kill_process_group(child_pid);
+                }
+                let _ = child.start_kill();
+                crate::sandbox::reap_uid(sandbox.uid);
+                info!("⚠️  Warmup build timed out");
+                let _ = crate::sandbox::lock_private_dir(&warmup_dir_clone);
+                crate::sandbox::release_project("warmup-cache");
+                return;
+            }
+        };
+        let warmup_stderr = stderr_task.await.unwrap_or_default();
+        if child_pid != 0 {
+            crate::sandbox::kill_process_group(child_pid);
+        }
+        crate::sandbox::reap_uid(sandbox.uid);
 
         match result {
             Ok(status) if status.success() => {
                 let elapsed = start.elapsed();
-                info!("✅ Build cache warmed up successfully in {:.1}s", elapsed.as_secs_f64());
-                info!("   Next user build will be much faster!");
+                if let Err(e) = crate::sandbox::publish_build_cache(&warmup_dir_clone.join("target")) {
+                    info!("Warmup finished but the read-only cache was not published: {e}");
+                }
+                // Native manifests do not enable the same satellite features as
+                // the satellite warmup. Build that set too so a new native
+                // project can reuse the cached proc-macro artifacts.
+                if let Err(e) = warm_native_cache().await {
+                    info!("Native warmup cache was not published: {e}");
+                }
+                let elapsed = start.elapsed();
+                info!("Build cache warmed up successfully in {:.1}s", elapsed.as_secs_f64());
             }
             Ok(status) => {
                 info!("⚠️  Warmup build exited with status: {}", status);
+                if !warmup_stderr.is_empty() {
+                    info!(
+                        "Warmup stderr: {}",
+                        crate::redact::redact_secrets(&warmup_stderr)
+                    );
+                }
             }
             Err(e) => {
                 info!("⚠️  Warmup build failed: {}", e);
             }
         }
+        if let Err(e) = crate::sandbox::lock_private_dir(&warmup_dir_clone) {
+            info!("Warmup directory was not locked: {e}");
+        }
+        crate::sandbox::release_project("warmup-cache");
     });
 
     info!("✅ Warmup build started in background (server ready to accept requests)");
     Ok(())
+}
+
+async fn warm_native_cache() -> anyhow::Result<()> {
+    let warmup_dir = programs_root().join("warmup-native");
+    fs::create_dir_all(warmup_dir.join("src"))?;
+    let cargo_toml = render_program_cargo_toml("warmup_native", BuildFramework::Native);
+    fs::write(warmup_dir.join("Cargo.toml"), cargo_toml)?;
+    fs::write(
+        warmup_dir.join("src/lib.rs"),
+        "use arch_program::{account::AccountInfo, entrypoint, program_error::ProgramError, pubkey::Pubkey};\nentrypoint!(process_instruction);\npub fn process_instruction(_program_id: &Pubkey, _accounts: &[AccountInfo], _instruction_data: &[u8]) -> Result<(), ProgramError> { Ok(()) }\n",
+    )?;
+    let sandbox = crate::sandbox::prepare_project("warmup-native")?;
+    let mut cmd = TokioCommand::new("cargo-build-sbf");
+    cmd.args([
+        "build-sbf",
+        "--offline",
+        "--skip-tools-install",
+        "--manifest-path",
+        &warmup_dir.join("Cargo.toml").to_string_lossy(),
+    ]);
+    crate::sandbox::configure_command(&mut cmd, &sandbox, build_timeout_secs());
+    let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let child_pid = child.id().unwrap_or(0);
+    let timeout = std::time::Duration::from_secs(build_timeout_secs());
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status?,
+        Err(_) => {
+            if child_pid != 0 {
+                crate::sandbox::kill_process_group(child_pid);
+            }
+            crate::sandbox::reap_uid(sandbox.uid);
+            let _ = crate::sandbox::lock_private_dir(&warmup_dir);
+            crate::sandbox::release_project("warmup-native");
+            return Err(anyhow!("native warmup timed out"));
+        }
+    };
+    if child_pid != 0 {
+        crate::sandbox::kill_process_group(child_pid);
+    }
+    crate::sandbox::reap_uid(sandbox.uid);
+    let merged = if status.success() {
+        crate::sandbox::merge_build_cache(&warmup_dir.join("target"))
+    } else {
+        Err(anyhow!("native warmup exited with {status}"))
+    };
+    let _ = crate::sandbox::lock_private_dir(&warmup_dir);
+    crate::sandbox::release_project("warmup-native");
+    merged
 }
 
 pub type Files = Vec<[String; 2]>;
@@ -627,9 +688,14 @@ pub async fn build(
         return Err(anyhow!("Invalid path"));
     }
 
+    if let Err(reason) = crate::sandbox::isolation_ready() {
+        return Err(anyhow!("Build isolation is unavailable: {reason}"));
+    }
+
     // Get or create program directory using UUID
-    let program_path = Path::new(PROGRAMS_DIR).join(uuid);
+    let program_path = programs_root().join(uuid);
     println!("Program directory: {:?}", program_path);
+    let build_sandbox = crate::sandbox::prepare_project(uuid)?;
 
     // Ensure the program directory and its subdirectories exist
     fs::create_dir_all(&program_path)?;
@@ -690,49 +756,12 @@ pub async fn build(
         return Err(anyhow!("Failed to create Cargo.toml file"));
     }
 
-    // Set up shared target directory for compiled artifacts
-    println!("Setting up shared target directory...");
-    let programs_dir = Path::new(PROGRAMS_DIR);
-    let target_dir = programs_dir.join("target");
-    fs::create_dir_all(&target_dir)?;
-
-    // CRITICAL: Set up shared CARGO_HOME for caching downloaded crates and registry
-    // This prevents re-downloading dependencies for every build!
-    let cargo_home = programs_dir.join(".cargo");
-    fs::create_dir_all(&cargo_home)?;
-    println!("Using shared CARGO_HOME: {:?}", cargo_home);
-
-    // Make sure cache directories have proper permissions
-    let _ = Command::new("chmod")
-        .arg("-R")
-        .arg("777")
-        .arg(&target_dir)
-        .output();
-    let _ = Command::new("chmod")
-        .arg("-R")
-        .arg("777")
-        .arg(&cargo_home)
-        .output();
-
-    let shared_target = match target_dir.canonicalize() {
-        Ok(path) => path,
-        Err(e) => {
-            println!("Warning: Failed to canonicalize target path: {}", e);
-            target_dir.clone()
-        }
-    };
-    println!("Using shared target directory: {:?}", shared_target);
-
-    let shared_cargo_home = match cargo_home.canonicalize() {
-        Ok(path) => path,
-        Err(e) => {
-            println!("Warning: Failed to canonicalize cargo home path: {}", e);
-            cargo_home.clone()
-        }
-    };
-    let shared_cargo_home_str = shared_cargo_home.to_str()
-        .ok_or_else(|| anyhow!("Failed to convert cargo home path to string"))?
-        .to_string();
+    // Each project keeps its own target directory and cargo home. Shared
+    // caches stay read-only to the build user.
+    let target_dir = program_path.join("target");
+    fs::create_dir_all(target_dir.join("deploy"))?;
+    let shared_target = target_dir.clone();
+    let _ = build_sandbox.uid;
 
     // Always remove any existing Cargo.lock so Cargo re-resolves with the
     // version caps in [dependencies] (proc-macro-crate, toml_edit, toml_datetime).
@@ -756,20 +785,7 @@ pub async fn build(
                 println!("PATH: {}", path);
             }
 
-            // Try to install cargo if not found
-            println!("Attempting to install Rust and Cargo...");
-            let install_result = Command::new("sh")
-                .arg("-c")
-                .arg("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y")
-                .output();
-
-            match install_result {
-                Ok(output) => {
-                    println!("Rust installation output: {}", String::from_utf8_lossy(&output.stdout));
-                    println!("Rust installation error: {}", String::from_utf8_lossy(&output.stderr));
-                },
-                Err(e) => println!("Failed to install Rust: {}", e)
-            }
+            return Err(anyhow!("cargo is not installed"));
         }
     } else {
         println!("Failed to check if cargo is installed: {}", cargo_path.err().unwrap());
@@ -819,17 +835,20 @@ pub async fn build(
         .canonicalize()
         .unwrap_or(shared_target.clone())
         .to_str()
-        .expect("Shared target directory path should be UTF-8")
+        .expect("Target directory path should be UTF-8")
         .to_string();
+
+    // Files were written as root. Hand the tree to the build user before compile.
+    crate::sandbox::prepare_project(uuid)?;
 
     // Verify paths exist
     println!("Verifying paths exist:");
     println!("Manifest path exists: {}", Path::new(&manifest_path_str).exists());
     println!("Deploy dir exists: {}", Path::new(&deploy_dir_str).exists());
-    println!("Shared target exists: {}", Path::new(&shared_target_str).exists());
+    println!("Target exists: {}", Path::new(&shared_target_str).exists());
 
     let mut getrandom_diag = String::new();
-    if build_diagnostics_enabled() {
+    if false && build_diagnostics_enabled() {
         // Pre-build diagnostic: find who depends on getrandom
         println!("Running diagnostics: 'cargo tree -i getrandom'...");
         let mut tree_cmd = Command::new("cargo");
@@ -861,7 +880,7 @@ pub async fn build(
         }
     }
 
-    if build_diagnostics_enabled() {
+    if false && build_diagnostics_enabled() {
         // NOTE: This is intentionally diagnostics-only. Running cargo update each build destroys
         // incremental caching and forces re-resolving/downloading crates.
         println!("Running diagnostics: cargo update -p bytemuck ...");
@@ -921,6 +940,8 @@ pub async fn build(
     // Build the args vector with absolute paths
     let mut build_args = vec![
         "build-sbf",
+        "--offline",
+        "--skip-tools-install",
         "--manifest-path",
         &manifest_path_str,
         "--sbf-out-dir",
@@ -951,8 +972,6 @@ pub async fn build(
     let mut child_cmd = TokioCommand::new("cargo-build-sbf");
     child_cmd
         .args(&build_args)
-        .env("CARGO_TARGET_DIR", &shared_target_str)
-        .env("CARGO_HOME", &shared_cargo_home_str) // Overridden by the sandbox when the SDK is vendored.
         .env("CARGO_BUILD_INCREMENTAL", "true")
         .env("CARGO_PROFILE_RELEASE_INCREMENTAL", "true")
         .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "256")
@@ -961,11 +980,13 @@ pub async fn build(
         .env("CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_DEBUG", "false")
         .env("CARGO_DEP_BYTEMUCK_DERIVE_VERSION", "1.5.0")
         .current_dir(&program_path); // Keep this to maintain relative path resolution
-    apply_build_sandbox!(child_cmd);
+    crate::sandbox::configure_command(&mut child_cmd, &build_sandbox, build_timeout_secs());
     let mut child = child_cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| anyhow!("failed to start isolated build: {e}"))?;
+    let child_pid = child.id().unwrap_or(0);
 
     // CRITICAL: Read stdout and stderr in PARALLEL to avoid deadlock
     // If we read sequentially, the child process can hang if one buffer fills up
@@ -1024,13 +1045,21 @@ pub async fn build(
             Ok(res) => res?,
             Err(_) => {
                 // Dropping `wait_future` released the mutable borrow on `child`.
+                if child_pid != 0 {
+                    crate::sandbox::kill_process_group(child_pid);
+                }
                 let _ = child.start_kill();
+                crate::sandbox::reap_uid(build_sandbox.uid);
                 return Err(anyhow!(
                     "Build timed out after {}s and was terminated",
                     timeout.as_secs()
                 ));
             }
         };
+    if child_pid != 0 {
+        crate::sandbox::kill_process_group(child_pid);
+    }
+    crate::sandbox::reap_uid(build_sandbox.uid);
 
     let stdout_lines = stdout_result.unwrap_or_default();
     let mut stderr_lines = stderr_result.unwrap_or_default();
@@ -1145,30 +1174,67 @@ async fn extract_idl(
         let _ = tx.send(format!("[IDL] Extracting IDL from {}", path.display())).await;
     }
 
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
-        // `IdlBuilder::build()` returns Err when the user's program either
-        // (a) doesn't compile at all, (b) has no `#[program]` macros, or
-        // (c) the satellite tooling rejected the manifest. In all cases we
-        // want to return None rather than propagate.
-        let idl = match arch_satellite_lang_idl::build::IdlBuilder::new()
-            .program_path(path)
-            .skip_lint(true)
-            .no_docs(false)
-            .build()
-        {
-            Ok(idl) => idl,
-            Err(e) => {
-                println!("[IDL] IdlBuilder rejected the program: {}", e);
-                return Ok(None);
-            }
-        };
-        let json = serde_json::to_string(&idl)?;
-        Ok(Some(json))
-    })
-    .await
-    .map_err(|join_err| anyhow!("IDL extraction join error: {}", join_err))?;
+    let uuid = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("IDL path is missing a project id"))?
+        .to_string();
+    let sandbox = crate::sandbox::prepare_project(&uuid)?;
+    let helper = idl_helper_path();
+    let path_arg = path.to_string_lossy().to_string();
 
-    result
+    let mut cmd = TokioCommand::new(&helper);
+    cmd.arg(&path_arg).current_dir(&path);
+    crate::sandbox::configure_command(&mut cmd, &sandbox, build_timeout_secs());
+    // IdlBuilder selects this toolchain and otherwise falls back to nightly.
+    // The image installs nightly up front so the helper does not download it.
+    cmd.env("RUSTUP_TOOLCHAIN", "nightly");
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| anyhow!("failed to start isolated IDL helper: {e}"))?;
+    let child_pid = child.id().unwrap_or(0);
+    let timeout = std::time::Duration::from_secs(build_timeout_secs());
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(result) => result.map_err(|e| anyhow!("IDL helper failed: {e}"))?,
+        Err(_) => {
+            if child_pid != 0 {
+                crate::sandbox::kill_process_group(child_pid);
+            }
+            crate::sandbox::reap_uid(sandbox.uid);
+            return Err(anyhow!("IDL helper timed out"));
+        }
+    };
+    if child_pid != 0 {
+        crate::sandbox::kill_process_group(child_pid);
+    }
+    crate::sandbox::reap_uid(sandbox.uid);
+
+    if !output.status.success() {
+        let err = crate::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr));
+        println!("[IDL] IdlBuilder rejected the program: {err}");
+        return Ok(None);
+    }
+    let json = String::from_utf8(output.stdout)
+        .map_err(|e| anyhow!("IDL helper returned non-utf8 output: {e}"))?;
+    let json = json.trim().to_string();
+    if json.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json))
+}
+
+fn idl_helper_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("arch-idl");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("/usr/local/bin/arch-idl")
 }
 
 async fn upload_to_gcs(uuid: &str, program_name: &str, binary_data: &[u8]) -> anyhow::Result<()> {
@@ -1222,7 +1288,7 @@ pub async fn get_binary(uuid: &str, program_name: &str) -> std::io::Result<Vec<u
     let binary_filename = format!("{}.so", safe_program_name);
 
     // First try to get from the exact UUID path
-    let program_path = Path::new(PROGRAMS_DIR)
+    let program_path = programs_root()
         .join(uuid)
         .join("target/deploy")
         .join(&binary_filename);
@@ -1254,7 +1320,7 @@ pub async fn get_binary(uuid: &str, program_name: &str) -> std::io::Result<Vec<u
 /// never touched. Runs on a background interval from `main`.
 pub async fn cleanup_old_builds(ttl_secs: u64) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let programs_dir = Path::new(PROGRAMS_DIR);
+        let programs_dir = programs_root();
         let entries = match fs::read_dir(programs_dir) {
             Ok(e) => e,
             Err(_) => return Ok(()), // nothing to clean yet
@@ -1286,7 +1352,10 @@ pub async fn cleanup_old_builds(ttl_secs: u64) -> anyhow::Result<()> {
             if let Some(age) = age {
                 if age > ttl {
                     match fs::remove_dir_all(&path) {
-                        Ok(()) => removed += 1,
+                        Ok(()) => {
+                            crate::sandbox::release_project(name);
+                            removed += 1;
+                        }
                         Err(e) => println!("[CLEANUP] Failed to remove {:?}: {}", path, e),
                     }
                 }
